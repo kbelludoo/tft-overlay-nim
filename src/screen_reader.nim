@@ -5,6 +5,8 @@
 
 import std/[algorithm, json, monotimes, os, osproc, sets, strformat, strutils, times]
 import ./models
+import ./delta_tela
+export delta_tela
 
 type
   HWND = pointer
@@ -107,6 +109,8 @@ type
     rawLines*: seq[string]
     latencyMs*: float64
     errMsg*: string
+    ocrSkipped*: bool  ## True quando o delta de tela pulou o OCR e reaproveitou a última leitura boa.
+    changedBands*: int  ## Faixas do HUD que mudaram desde o último OCR (0..5).
 
   ScreenSanityState* = object
     ## Cross-reading confirmation state for implausible HP/gold values.
@@ -415,19 +419,20 @@ proc captureRegionsViaPrintWindowBand(hwnd: HWND, winW, winH: int32, hdcScreen, 
     if blitRegionToBand(hdcMem, hdcWinMem, 0, 0, reg, int32(i), bandH):
       result = true
 
-proc captureHudBandsToBmp(win: TftWindowRect, regs: openArray[HudRegion], bandH: int32, outBmpPath: string): tuple[ok: bool, bandHeight: int32, errMsg: string] =
+proc captureHudBandsToBmp(win: TftWindowRect, regs: openArray[HudRegion], bandH: int32, outBmpPath: string): tuple[ok: bool, bandHeight: int32, errMsg: string, bandSignatures: seq[AssinaturaFaixa]] =
   ## Shared passive capture helper writing N HUD regions vertically stacked into a 24-bit composite BMP.
+  ## Also returns the delta-de-tela signature of each band, computed on the in-memory pixels.
   if not win.found:
-    return (false, bandH, "TFT window not found")
+    return (false, bandH, "TFT window not found", @[])
   let compH = bandH * int32(regs.len)
   let hdcScreen = GetDC(nil)
   if hdcScreen == nil:
-    return (false, bandH, "GetDC(nil) failed")
+    return (false, bandH, "GetDC(nil) failed", @[])
   defer: discard ReleaseDC(nil, hdcScreen)
 
   let hdcMem = CreateCompatibleDC(hdcScreen)
   if hdcMem == nil:
-    return (false, bandH, "CreateCompatibleDC failed")
+    return (false, bandH, "CreateCompatibleDC failed", @[])
   defer: discard DeleteDC(hdcMem)
 
   var bih = BITMAPINFOHEADER(
@@ -441,7 +446,7 @@ proc captureHudBandsToBmp(win: TftWindowRect, regs: openArray[HudRegion], bandH:
   var bits: pointer = nil
   let hBmp = CreateDIBSection(hdcMem, addr bih, DIB_RGB_COLORS, addr bits, nil, 0)
   if hBmp == nil or bits == nil:
-    return (false, bandH, "CreateDIBSection failed")
+    return (false, bandH, "CreateDIBSection failed", @[])
   defer: discard DeleteObject(hBmp)
 
   let oldBmp = SelectObject(hdcMem, hBmp)
@@ -462,15 +467,25 @@ proc captureHudBandsToBmp(win: TftWindowRect, regs: openArray[HudRegion], bandH:
     anyBlt = captureRegionsViaPrintWindowBand(win.hwnd, win.width, win.height, hdcScreen, hdcMem, regs, bandH)
 
   if not anyBlt:
-    return (false, bandH, "StretchBlt and PrintWindow failed (desktop session locked or protected)")
+    return (false, bandH, "StretchBlt and PrintWindow failed (desktop session locked or protected)", @[])
+  let rowStride = ((CompositeW * 3 + 3) div 4) * 4
+  let raw = cast[ptr UncheckedArray[uint8]](bits)
+  let bandSignatures = assinaturasDasFaixas(
+    raw.toOpenArray(0, int(rowStride) * int(compH) - 1),
+    int(CompositeW), int(compH), regs.len, int(bandH), int(rowStride))
   if not writeBmp24(outBmpPath, CompositeW, compH, bits):
-    return (false, bandH, "Failed writing BMP")
-  (true, bandH, "")
+    return (false, bandH, "Failed writing BMP", @[])
+  (true, bandH, "", bandSignatures)
+
+proc captureCompositeHudBmpComAssinaturas*(win: TftWindowRect, outBmpPath: string): tuple[ok: bool, bandHeight: int32, errMsg: string, bandSignatures: seq[AssinaturaFaixa]] =
+  ## Same capture as captureCompositeHudBmp, plus the delta-de-tela signature of each of the 5 HUD bands.
+  let regs = computeHudRegions(win.width, win.height)
+  captureHudBandsToBmp(win, regs, BandH, outBmpPath)
 
 proc captureCompositeHudBmp*(win: TftWindowRect, outBmpPath: string): tuple[ok: bool, bandHeight: int32, errMsg: string] =
   ## Captures 5 HUD regions passively from screen DC (or PrintWindow fallback) into one 960x400 24-bit BMP.
-  let regs = computeHudRegions(win.width, win.height)
-  captureHudBandsToBmp(win, regs, BandH, outBmpPath)
+  let cap = captureCompositeHudBmpComAssinaturas(win, outBmpPath)
+  (cap.ok, cap.bandHeight, cap.errMsg)
 
 proc computeExtendedHudRegions*(winW, winH: int32): array[5, HudRegion] =
   ## Computes normalized bounding boxes for left-sidebar traits, scout header, and 3 augment choice cards.
@@ -493,7 +508,8 @@ proc computeExtendedHudRegions*(winW, winH: int32): array[5, HudRegion] =
 proc captureExtendedHudBmp*(win: TftWindowRect, outBmpPath: string): tuple[ok: bool, bandHeight: int32, errMsg: string] =
   ## Captures extended regions (left trait sidebar, scout banner, 3 augment cards) into a 960x560 composite BMP.
   let regs = computeExtendedHudRegions(win.width, win.height)
-  captureHudBandsToBmp(win, regs, ExtBandH, outBmpPath)
+  let cap = captureHudBandsToBmp(win, regs, ExtBandH, outBmpPath)
+  (cap.ok, cap.bandHeight, cap.errMsg)
 
 proc renderSyntheticExtendedHudBmp*(traitsLines: openArray[string], scoutBanner: string,
                                     card1, card2, card3: string, outBmpPath: string): tuple[ok: bool, bandHeight: int32] =
@@ -1226,14 +1242,23 @@ proc parseCompositeOcr*(lines: openArray[OcrLine], bandHeight: int32, knownChamp
       result.hasShopSlots = true
       break
 
+var gDeltaGate: DeltaGate
+  ## Porteiro do delta de tela entre scans (overlay é single-threaded aqui).
+var gDeltaUltimaLeitura: ScreenReading
+  ## Última leitura com OCR bom, reaproveitada quando o HUD não mudou.
+
 proc scanTftScreen*(dataset: Dataset): ScreenReading =
   ## Full Vanguard-safe passive scan: locate TFT window -> GDI capture -> WinRT OCR -> Set 19 parse.
+  ## Delta de tela: se as 5 faixas do HUD estão idênticas às do último OCR
+  ## bom, pula o OCR e devolve a última leitura (ocrSkipped=true). Qualquer
+  ## dúvida (sem cache, janela trocada, falha, ressync) faz OCR completo.
   let t0 = getMonoTime()
   defer:
     result.latencyMs = float64((getMonoTime() - t0).inMicroseconds) / 1000.0
 
   let win = findTftWindow()
   if not win.found:
+    gDeltaGate.invalidar()
     result.errMsg = "Janela do TFT nao encontrada (abra uma partida em Janela Sem Bordas)."
     return result
 
@@ -1246,14 +1271,27 @@ proc scanTftScreen*(dataset: Dataset): ScreenReading =
   defer:
     if fileExists(tmpBmp): removeFile(tmpBmp)
 
-  let cap = captureCompositeHudBmp(win, tmpBmp)
+  let cap = captureCompositeHudBmpComAssinaturas(win, tmpBmp)
   if not cap.ok:
+    gDeltaGate.invalidar()
     result.errMsg = cap.errMsg
     return result
   result.captured = true
 
+  let decisao = gDeltaGate.decidir(cap.bandSignatures, win.width, win.height)
+  result.changedBands = decisao.faixasMudadas
+  if decisao.pularOcr:
+    result = gDeltaUltimaLeitura
+    result.windowTitle = win.title
+    result.winW = win.width
+    result.winH = win.height
+    result.ocrSkipped = true
+    result.changedBands = 0
+    return result
+
   let ocr = runWinRtOcrOnBmp(tmpBmp)
   if not ocr.ok:
+    gDeltaGate.invalidar()
     result.errMsg = ocr.errMsg
     return result
 
@@ -1272,6 +1310,8 @@ proc scanTftScreen*(dataset: Dataset): ScreenReading =
   result.shopSlots = parsed.shopSlots
   result.hasShopSlots = parsed.hasShopSlots
   result.rawLines = parsed.rawLines
+  gDeltaGate.registrarLeituraBoa(cap.bandSignatures, win.width, win.height)
+  gDeltaUltimaLeitura = result
 
 proc stageMajorOf*(stage: string): int =
   ## Major stage number ("2-2" -> 2); 0 when unparseable.
