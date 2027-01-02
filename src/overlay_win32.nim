@@ -345,7 +345,7 @@ proc shouldReleaseAugmentWait*(stage: string, hasStage, offeredActive: bool): bo
 
 proc decideNewMatchReset*(prevStage, readStage: string, hasStage: bool,
                           hp: int, hasHp: bool, regressionStreak: int,
-                          windowReopened: bool): tuple[reset: bool, streak: int] =
+                          windowReopened: bool, freshObservation = true): tuple[reset: bool, streak: int] =
   ## Pure fail-closed new-match decision. The TFT window stays open between
   ## matches, so session state must reset from readings, not window events
   ## alone. Reset when: the game window closed and reopened with a session
@@ -356,7 +356,7 @@ proc decideNewMatchReset*(prevStage, readStage: string, hasStage: bool,
   let prev = parseStageOrdinal(prevStage)
   if windowReopened and prev.ok and (prev.major * 10 + prev.minor) > 11:
     return (true, 0)
-  if not hasStage:
+  if not freshObservation or not hasStage:
     return (false, regressionStreak)
   let read = parseStageOrdinal(readStage)
   if not prev.ok or not read.ok:
@@ -731,6 +731,7 @@ proc resetLiveSession*(ctx: OverlayContext, reason: string) =
   ## shop marks, chosen/offered augments or comp plan from the previous one.
   ## waitingForAugments returns to true; runCycle recomputes it from
   ## hasRealAugmentInfo, so both are reset together here.
+  invalidateScreenDelta()
   ctx.liveInput = freshLiveMatchInput()
   ctx.lastInput = ctx.liveInput
   ctx.hasRealAugmentInfo = false
@@ -1928,11 +1929,14 @@ proc syncFromTftScreen(ctx: OverlayContext): bool =
   let prevHasSlots = ctx.hasShopSlots
   let fw = findTftWindow()
   if fw.found and (not isTftWindowForeground(fw)):
+    invalidateScreenDelta()
     let cleared = applyShopReading(false, false, prevSlots)
     ctx.shopSlots = cleared.slots
     ctx.hasShopSlots = cleared.hasSlots
     return prevHasSlots
-  let reading = scanTftScreen(ctx.dataset)
+  let forceFresh = not ctx.liveSessionStarted or ctx.sanity.pendingHpCount > 0 or
+    ctx.sanity.pendingGoldZeroCount > 0 or ctx.stageRegressionStreak > 0
+  let reading = scanTftScreen(ctx.dataset, forceFresh)
   if not reading.windowFound or not reading.ocrOk:
     let cleared = applyShopReading(false, false, prevSlots)
     ctx.shopSlots = cleared.slots
@@ -1957,14 +1961,15 @@ proc syncFromTftScreen(ctx: OverlayContext): bool =
     if ctx.liveSessionStarted:
       let decision = decideNewMatchReset(ctx.liveInput.stage, reading.stage,
         reading.hasStage, reading.hp, reading.hasHp,
-        ctx.stageRegressionStreak, false)
+        ctx.stageRegressionStreak, false, not reading.ocrSkipped)
       ctx.stageRegressionStreak = decision.streak
       if decision.reset:
         resetLiveSession(ctx, fmt"stage {ctx.liveInput.stage} -> {reading.stage}")
         matchReset = true
-    let applied = applyShopReading(true, reading.hasShopSlots, reading.shopSlots)
-    ctx.shopSlots = applied.slots
-    ctx.hasShopSlots = applied.hasSlots
+    if not reading.ocrSkipped:
+      let applied = applyShopReading(true, reading.hasShopSlots, reading.shopSlots)
+      ctx.shopSlots = applied.slots
+      ctx.hasShopSlots = applied.hasSlots
     let slotsChanged = (ctx.shopSlots != prevSlots) or (ctx.hasShopSlots != prevHasSlots)
 
     var base =
@@ -1988,7 +1993,7 @@ proc syncFromTftScreen(ctx: OverlayContext): bool =
     # already chosen, so release the wait instead of holding suggestions
     # and the shop rescan until an augment event that already happened.
     var releasedWait = false
-    if ctx.waitingForAugments and
+    if not reading.ocrSkipped and ctx.waitingForAugments and
         shouldReleaseAugmentWait(reading.stage, reading.hasStage, ctx.offeredAugs.active):
       ctx.hasRealAugmentInfo = true
       ctx.waitingForAugments = false
@@ -1996,16 +2001,17 @@ proc syncFromTftScreen(ctx: OverlayContext): bool =
       appendOverlayLiveLog(fmt"AUG_WAIT_RELEASED stage='{reading.stage}' (abertura no meio da partida)")
     let shopLog = reading.shop.join(", ")
     appendOverlayLiveLog(
-      fmt"HUD_SCAN win={reading.winW}x{reading.winH} lat={reading.latencyMs:.0f}ms " &
+      fmt"HUD_SCAN win={reading.winW}x{reading.winH} lat={reading.latencyMs:.0f}ms cached={reading.ocrSkipped} " &
       fmt"stage='{reading.stage}'({reading.hasStage}) gold={reading.gold}({reading.hasGold}) " &
       fmt"lvl={reading.level}({reading.hasLevel}) hp={reading.hp}({reading.hasHp}) " &
       fmt"shop=[{shopLog}] traits={extRes.traitCount} augActive={ctx.offeredAugs.active}"
     )
     if matchReset or releasedWait or slotsChanged or m.updatedFields > 0 or extRes.traitCount > 0 or ctx.offeredAugs.active or (wasOffered and not ctx.offeredAugs.active):
-      ctx.liveStatus = fmt"Tela TFT OK ({reading.latencyMs:.0f}ms | {m.updatedFields}c | {extRes.traitCount} sin)"
+      ctx.liveStatus = if reading.ocrSkipped: fmt"Tela TFT cache (sem novo OCR | {extRes.traitCount} sin)" else: fmt"Tela TFT OK ({reading.latencyMs:.0f}ms | {m.updatedFields}c | {extRes.traitCount} sin)"
       return true
-    ctx.liveStatus = "Tela TFT capturada (sem novos campos)"
+    ctx.liveStatus = if reading.ocrSkipped: "Tela TFT cache (sem novo OCR)" else: "Tela TFT capturada (sem novos campos)"
   except CatchableError as e:
+    invalidateScreenDelta()
     let cleared = applyShopReading(false, false, ctx.shopSlots)
     ctx.shopSlots = cleared.slots
     ctx.hasShopSlots = cleared.hasSlots

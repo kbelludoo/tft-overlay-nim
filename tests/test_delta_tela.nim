@@ -21,6 +21,9 @@ const
   H = BandH * Bandas
   Stride = ((W * 3 + 3) div 4) * 4
 
+let id = DeltaIdentity(windowId: 1, processId: 2, generation: 1, winW: 1920, winH: 1080)
+let smaller = DeltaIdentity(windowId: 1, processId: 2, generation: 1, winW: 1280, winH: 720)
+
 proc quadroBase(): seq[uint8] =
   result = newSeq[uint8](Stride * H)
   for i in 0 ..< result.len:
@@ -51,52 +54,52 @@ check("so a faixa da loja muda", hLoja[4] != hBase[4] and
 
 var ruido = base
 for i in 0 ..< ruido.len:
-  ruido[i] = uint8(min(255, int(ruido[i]) + 3))  # brilho +3, dentro da quantizacao
+  ruido[i] = uint8(min(255, int(ruido[i]) + 3))
 let hRuido = assinaturasDasFaixas(ruido, W, H, Bandas, BandH, Stride)
 var algumaFaixaMudou = false
 for i in 0 ..< Bandas:
   if faixaMudou(hBase[i], hRuido[i]):
     algumaFaixaMudou = true
-check("ruido pequeno de brilho nao acusa mudanca", not algumaFaixaMudou)
+check("mudanca de brilho nao pode servir OCR antigo", algumaFaixaMudou)
 
 check("faixa fora do quadro devolve vazia",
   assinaturaFaixa(base, W, H, 99, BandH, Stride).len == 0)
 
 # --- Porteiro ---
 var gate: DeltaGate
-check("sem cache, nunca pula", gate.decidir(hBase, 1920, 1080) == (false, 5))
-gate.registrarLeituraBoa(hBase, 1920, 1080)
-check("HUD parado pula o OCR", gate.decidir(hBase, 1920, 1080) == (true, 0))
+check("sem cache, nunca pula", gate.decidir(hBase, id) == (false, 5))
+gate.registrarLeituraBoa(hBase, id)
+check("HUD parado pula o OCR", gate.decidir(hBase, id) == (true, 0))
 check("loja mudou, faz OCR e conta 1 faixa",
-  gate.decidir(hLoja, 1920, 1080) == (false, 1))
+  gate.decidir(hLoja, id) == (false, 1))
 check("resolucao trocou, faz OCR",
-  gate.decidir(hBase, 1280, 720) == (false, 5))
-check("hashes vazios, faz OCR", gate.decidir(@[], 1920, 1080) == (false, 0))
+  gate.decidir(hBase, smaller) == (false, 5))
+check("hashes vazios, faz OCR", gate.decidir(@[], id) == (false, 0))
 
 var gate2: DeltaGate
-gate2.registrarLeituraBoa(hBase, 1920, 1080)
+gate2.registrarLeituraBoa(hBase, id)
 var pulos = 0
 for _ in 1 .. 20:
-  if gate2.decidir(hBase, 1920, 1080).pularOcr:
+  if gate2.decidir(hBase, id).pularOcr:
     inc pulos
   else:
-    gate2.registrarLeituraBoa(hBase, 1920, 1080)  # OCR de ressync deu bom
+    gate2.registrarLeituraBoa(hBase, id)  # OCR de ressync deu bom
 check("ressync forca OCR a cada 8 pulos (20 scans, >=17 pulos)", pulos >= 17)
 check("contadores batem", gate2.totalScans == 20 and gate2.totalPulos == pulos)
 
 gate2.invalidar()
 check("depois de invalidar, faz OCR",
-  gate2.decidir(hBase, 1920, 1080).pularOcr == false)
+  gate2.decidir(hBase, id).pularOcr == false)
 
 # Benchmark sintetico: 100 scans com HUD parado.
 var gate3: DeltaGate
-gate3.registrarLeituraBoa(hBase, 1920, 1080)
+gate3.registrarLeituraBoa(hBase, id)
 var pulos100 = 0
 for _ in 1 .. 100:
-  if gate3.decidir(hBase, 1920, 1080).pularOcr:
+  if gate3.decidir(hBase, id).pularOcr:
     inc pulos100
   else:
-    gate3.registrarLeituraBoa(hBase, 1920, 1080)
+    gate3.registrarLeituraBoa(hBase, id)
 echo fmt"benchmark: {pulos100}/100 OCRs pulados com HUD parado"
 check("benchmark pula >= 85 de 100", pulos100 >= 85)
 

@@ -213,6 +213,10 @@ check("scan inicial ultima tentativa ainda vai", shouldInitialScan(true, false, 
 # --- New match reset decision (pure, fail-closed) ---
 check("reset partida nova 4-1 -> 1-2 hp100 imediato",
   decideNewMatchReset("4-1", "1-2", true, 100, true, 0, false) == (true, 0))
+check("regression from reused OCR never advances confirmation",
+  decideNewMatchReset("4-1", "2-3", true, 64, true, 1, false, false) == (false, 1))
+check("reused stage-one reading cannot trigger immediate new match",
+  decideNewMatchReset("4-1", "1-2", true, 100, true, 0, false, false) == (false, 0))
 check("reset regressao unica sem hp100 so arma streak",
   decideNewMatchReset("4-1", "2-3", true, 64, true, 0, false) == (false, 1))
 check("reset regressao confirmada segunda leitura",
