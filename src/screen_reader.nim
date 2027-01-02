@@ -5,6 +5,8 @@
 
 import std/[algorithm, json, monotimes, os, osproc, sets, strformat, strutils, times]
 import ./models
+import ./delta_tela
+export delta_tela
 
 type
   HWND = pointer
@@ -107,6 +109,8 @@ type
     rawLines*: seq[string]
     latencyMs*: float64
     errMsg*: string
+    ocrSkipped*: bool  ## True quando o delta de tela pulou o OCR e reaproveitou a última leitura boa.
+    changedBands*: int  ## Faixas do HUD que mudaram desde o último OCR (0..5).
 
   ScreenSanityState* = object
     ## Cross-reading confirmation state for implausible HP/gold values.
@@ -166,6 +170,8 @@ const
 proc EnumWindows(lpEnumFunc: WNDENUMPROC, lParam: LPARAM): BOOL {.stdcall, dynlib: "user32.dll", importc.}
 proc IsWindowVisible(hwnd: HWND): BOOL {.stdcall, dynlib: "user32.dll", importc.}
 proc IsIconic(hwnd: HWND): BOOL {.stdcall, dynlib: "user32.dll", importc.}
+proc GetWindowThreadProcessId(hwnd: HWND, processId: ptr DWORD): DWORD {.stdcall, dynlib: "user32.dll", importc.}
+proc GdiFlush(): BOOL {.stdcall, dynlib: "gdi32.dll", importc.}
 proc GetWindowTextW(hwnd: HWND, lpString: WideCString, nMaxCount: int32): int32 {.stdcall, dynlib: "user32.dll", importc.}
 proc GetClassNameW(hwnd: HWND, lpClassName: WideCString, nMaxCount: int32): int32 {.stdcall, dynlib: "user32.dll", importc.}
 proc GetClientRect(hwnd: HWND, lpRect: ptr RECT): BOOL {.stdcall, dynlib: "user32.dll", importc.}
@@ -363,14 +369,15 @@ proc blitRegionToBand(hdcDst, hdcSrc: HDC, baseX, baseY: int32, reg: HudRegion, 
     let sliceH = (reg.h + 2) div 3
     let ov = max(4'i32, int32(float(reg.h) * 0.06))
     let slotW = (CompositeW - 24 - 16) div 3
+    result = true
     for k in 0 ..< 3:
       let sy = reg.y + max(0'i32, int32(k) * sliceH - (if k > 0: ov else: 0'i32))
       let endY = min(reg.y + reg.h, reg.y + int32(k + 1) * sliceH + (if k < 2: ov else: 0'i32))
       let sh = max(8'i32, endY - sy)
       let fitted = fitBandRect(reg.w, sh, slotW, maxH)
       let dx = 12'i32 + int32(k) * (slotW + 8'i32)
-      if StretchBlt(hdcDst, dx, dstY, fitted.w, fitted.h, hdcSrc, baseX + reg.x, baseY + sy, reg.w, sh, SRCCOPY) != 0:
-        result = true
+      if StretchBlt(hdcDst, dx, dstY, fitted.w, fitted.h, hdcSrc, baseX + reg.x, baseY + sy, reg.w, sh, SRCCOPY) == 0:
+        result = false
   else:
     let fitted = fitBandRect(reg.w, reg.h, CompositeW - 24, maxH)
     if StretchBlt(hdcDst, 12, dstY, fitted.w, fitted.h, hdcSrc, baseX + reg.x, baseY + reg.y, reg.w, reg.h, SRCCOPY) != 0:
@@ -401,33 +408,37 @@ proc captureRegionsViaPrintWindowBand(hwnd: HWND, winW, winH: int32, hdcScreen, 
   defer: discard DeleteObject(hBmpWin)
 
   let oldWinBmp = SelectObject(hdcWinMem, hBmpWin)
+  if oldWinBmp == nil or oldWinBmp == cast[HGDIOBJ](-1): return false
   defer: discard SelectObject(hdcWinMem, oldWinBmp)
 
-  var pwOk = PrintWindow(hwnd, hdcWinMem, PW_CLIENTONLY) != 0
+  var pwOk = PrintWindow(hwnd, hdcWinMem, PW_CLIENTONLY) != 0 and GdiFlush() != 0
   if not pwOk or not hasAnyBrightPixel(winBits, winW, winH):
-    pwOk = PrintWindow(hwnd, hdcWinMem, PW_CLIENTONLY or PW_RENDERFULLCONTENT) != 0
+    pwOk = PrintWindow(hwnd, hdcWinMem, PW_CLIENTONLY or PW_RENDERFULLCONTENT) != 0 and GdiFlush() != 0
   if not pwOk or not hasAnyBrightPixel(winBits, winW, winH):
-    pwOk = PrintWindow(hwnd, hdcWinMem, 0'u32) != 0
+    pwOk = PrintWindow(hwnd, hdcWinMem, 0'u32) != 0 and GdiFlush() != 0
   if not pwOk or not hasAnyBrightPixel(winBits, winW, winH):
     return false
 
+  result = regs.len > 0
   for i, reg in regs:
-    if blitRegionToBand(hdcMem, hdcWinMem, 0, 0, reg, int32(i), bandH):
-      result = true
+    if not blitRegionToBand(hdcMem, hdcWinMem, 0, 0, reg, int32(i), bandH):
+      result = false
 
-proc captureHudBandsToBmp(win: TftWindowRect, regs: openArray[HudRegion], bandH: int32, outBmpPath: string): tuple[ok: bool, bandHeight: int32, errMsg: string] =
+proc captureHudBandsToBmp(win: TftWindowRect, regs: openArray[HudRegion], bandH: int32, outBmpPath: string, includeSignatures = true): tuple[ok: bool, bandHeight: int32, errMsg: string, bandSignatures: seq[AssinaturaFaixa]] =
   ## Shared passive capture helper writing N HUD regions vertically stacked into a 24-bit composite BMP.
-  if not win.found:
-    return (false, bandH, "TFT window not found")
+  ## Also returns the delta-de-tela signature of each band, computed on the in-memory pixels.
+  if not win.found or win.width <= 0 or win.height <= 0 or
+      regs.len notin 1..64 or bandH notin 1..1024:
+    return (false, bandH, "TFT window or capture geometry invalid", @[])
   let compH = bandH * int32(regs.len)
   let hdcScreen = GetDC(nil)
   if hdcScreen == nil:
-    return (false, bandH, "GetDC(nil) failed")
+    return (false, bandH, "GetDC(nil) failed", @[])
   defer: discard ReleaseDC(nil, hdcScreen)
 
   let hdcMem = CreateCompatibleDC(hdcScreen)
   if hdcMem == nil:
-    return (false, bandH, "CreateCompatibleDC failed")
+    return (false, bandH, "CreateCompatibleDC failed", @[])
   defer: discard DeleteDC(hdcMem)
 
   var bih = BITMAPINFOHEADER(
@@ -441,36 +452,60 @@ proc captureHudBandsToBmp(win: TftWindowRect, regs: openArray[HudRegion], bandH:
   var bits: pointer = nil
   let hBmp = CreateDIBSection(hdcMem, addr bih, DIB_RGB_COLORS, addr bits, nil, 0)
   if hBmp == nil or bits == nil:
-    return (false, bandH, "CreateDIBSection failed")
+    return (false, bandH, "CreateDIBSection failed", @[])
   defer: discard DeleteObject(hBmp)
 
   let oldBmp = SelectObject(hdcMem, hBmp)
+  if oldBmp == nil or oldBmp == cast[HGDIOBJ](-1):
+    return (false, bandH, "SelectObject failed", @[])
   defer: discard SelectObject(hdcMem, oldBmp)
 
   let bgBr = CreateSolidBrush(rgb(12, 14, 20))
+  if bgBr == nil: return (false, bandH, "CreateSolidBrush failed", @[])
   defer: discard DeleteObject(bgBr)
   var fullRc = RECT(left: 0, top: 0, right: CompositeW, bottom: compH)
-  discard FillRect(hdcMem, addr fullRc, bgBr)
+  if FillRect(hdcMem, addr fullRc, bgBr) == 0:
+    return (false, bandH, "FillRect failed", @[])
   discard SetStretchBltMode(hdcMem, HALFTONE)
 
-  var anyBlt = false
+  var complete = true
   for i, reg in regs:
-    if blitRegionToBand(hdcMem, hdcScreen, win.left, win.top, reg, int32(i), bandH):
-      anyBlt = true
-
-  if (not anyBlt or (not hasAnyBrightPixel(bits, CompositeW, compH))) and win.hwnd != nil:
-    anyBlt = captureRegionsViaPrintWindowBand(win.hwnd, win.width, win.height, hdcScreen, hdcMem, regs, bandH)
-
-  if not anyBlt:
-    return (false, bandH, "StretchBlt and PrintWindow failed (desktop session locked or protected)")
+    if not blitRegionToBand(hdcMem, hdcScreen, win.left, win.top, reg, int32(i), bandH):
+      complete = false
+  if GdiFlush() == 0: complete = false
+  if complete and not hasAnyBrightPixel(bits, CompositeW, compH):
+    complete = false
+  if not complete and win.hwnd != nil:
+    # Avoid mixing partial captures from two paths.
+    if FillRect(hdcMem, addr fullRc, bgBr) == 0:
+      return (false, bandH, "Fallback FillRect failed", @[])
+    complete = captureRegionsViaPrintWindowBand(win.hwnd, win.width, win.height, hdcScreen, hdcMem, regs, bandH)
+    if GdiFlush() == 0: complete = false
+  if not complete:
+    return (false, bandH, "Incomplete HUD capture (at least one region/slice failed)", @[])
+  let rowStride = ((CompositeW * 3 + 3) div 4) * 4
+  let raw = cast[ptr UncheckedArray[uint8]](bits)
+  var bandSignatures: seq[AssinaturaFaixa]
+  if includeSignatures:
+    bandSignatures = assinaturasDasFaixas(
+      raw.toOpenArray(0, int(rowStride) * int(compH) - 1),
+      int(CompositeW), int(compH), regs.len, int(bandH), int(rowStride))
+    if bandSignatures.len != regs.len:
+      return (false, bandH, "Invalid HUD capture geometry", @[])
   if not writeBmp24(outBmpPath, CompositeW, compH, bits):
-    return (false, bandH, "Failed writing BMP")
-  (true, bandH, "")
+    return (false, bandH, "Failed writing BMP", @[])
+  (true, bandH, "", bandSignatures)
+
+proc captureCompositeHudBmpComAssinaturas*(win: TftWindowRect, outBmpPath: string): tuple[ok: bool, bandHeight: int32, errMsg: string, bandSignatures: seq[AssinaturaFaixa]] =
+  ## Same capture as captureCompositeHudBmp, plus the delta-de-tela signature of each of the 5 HUD bands.
+  let regs = computeHudRegions(win.width, win.height)
+  captureHudBandsToBmp(win, regs, BandH, outBmpPath)
 
 proc captureCompositeHudBmp*(win: TftWindowRect, outBmpPath: string): tuple[ok: bool, bandHeight: int32, errMsg: string] =
   ## Captures 5 HUD regions passively from screen DC (or PrintWindow fallback) into one 960x400 24-bit BMP.
   let regs = computeHudRegions(win.width, win.height)
-  captureHudBandsToBmp(win, regs, BandH, outBmpPath)
+  let cap = captureHudBandsToBmp(win, regs, BandH, outBmpPath, false)
+  (cap.ok, cap.bandHeight, cap.errMsg)
 
 proc computeExtendedHudRegions*(winW, winH: int32): array[5, HudRegion] =
   ## Computes normalized bounding boxes for left-sidebar traits, scout header, and 3 augment choice cards.
@@ -493,7 +528,8 @@ proc computeExtendedHudRegions*(winW, winH: int32): array[5, HudRegion] =
 proc captureExtendedHudBmp*(win: TftWindowRect, outBmpPath: string): tuple[ok: bool, bandHeight: int32, errMsg: string] =
   ## Captures extended regions (left trait sidebar, scout banner, 3 augment cards) into a 960x560 composite BMP.
   let regs = computeExtendedHudRegions(win.width, win.height)
-  captureHudBandsToBmp(win, regs, ExtBandH, outBmpPath)
+  let cap = captureHudBandsToBmp(win, regs, ExtBandH, outBmpPath, false)
+  (cap.ok, cap.bandHeight, cap.errMsg)
 
 proc renderSyntheticExtendedHudBmp*(traitsLines: openArray[string], scoutBanner: string,
                                     card1, card2, card3: string, outBmpPath: string): tuple[ok: bool, bandHeight: int32] =
@@ -1226,8 +1262,39 @@ proc parseCompositeOcr*(lines: openArray[OcrLine], bandHeight: int32, knownChamp
       result.hasShopSlots = true
       break
 
-proc scanTftScreen*(dataset: Dataset): ScreenReading =
-  ## Full Vanguard-safe passive scan: locate TFT window -> GDI capture -> WinRT OCR -> Set 19 parse.
+var gDeltaGate: DeltaGate
+var gDeltaUltimaLeitura: ScreenReading
+var gDeltaGeneration = 1'u64
+var gDeltaKnown: seq[string]
+var gDeltaPatch: string
+var gDeltaSet: int64
+
+proc invalidateScreenDelta*() =
+  gDeltaGate.invalidar()
+  gDeltaUltimaLeitura = ScreenReading()
+  gDeltaKnown = @[]
+  gDeltaPatch = ""
+  gDeltaSet = 0
+  if gDeltaGeneration == high(uint64): gDeltaGeneration = 1
+  else: inc gDeltaGeneration
+
+proc cacheableHudReading*(r: ScreenReading): bool =
+  ## An incomplete or empty OCR must not suppress a retry.
+  if not (r.ocrOk and not r.ocrSkipped and r.hasStage and r.hasGold and
+          r.hasLevel and r.hasHp and r.hasShopSlots and r.rawLines.len in 1..256):
+    return false
+  var total = 0
+  for line in r.rawLines:
+    if line.len > 65536-total: return false
+    total += line.len
+  true
+
+proc scanTftScreen*(dataset: Dataset, forceFresh = false): ScreenReading =
+  ## Cache only exact complete pixels and use cached data for display only.
+  if forceFresh: invalidateScreenDelta()
+  var finished = false
+  defer:
+    if not finished: invalidateScreenDelta()
   let t0 = getMonoTime()
   defer:
     result.latencyMs = float64((getMonoTime() - t0).inMicroseconds) / 1000.0
@@ -1246,18 +1313,36 @@ proc scanTftScreen*(dataset: Dataset): ScreenReading =
   defer:
     if fileExists(tmpBmp): removeFile(tmpBmp)
 
-  let cap = captureCompositeHudBmp(win, tmpBmp)
+  let cap = captureCompositeHudBmpComAssinaturas(win, tmpBmp)
   if not cap.ok:
     result.errMsg = cap.errMsg
     return result
   result.captured = true
+
+  let known = extractKnownChampions(dataset)
+  if known != gDeltaKnown or dataset.patch != gDeltaPatch or dataset.setNumber != gDeltaSet:
+    invalidateScreenDelta()
+  var pid: DWORD
+  discard GetWindowThreadProcessId(win.hwnd, addr pid)
+  let identity = DeltaIdentity(windowId: uint64(cast[uint](win.hwnd)),
+    processId: pid, generation: gDeltaGeneration, winW: win.width, winH: win.height)
+  let decisao = gDeltaGate.decidir(cap.bandSignatures, identity)
+  result.changedBands = decisao.faixasMudadas
+  if decisao.pularOcr:
+    result = gDeltaUltimaLeitura
+    result.windowTitle = win.title
+    result.winW = win.width
+    result.winH = win.height
+    result.ocrSkipped = true
+    result.changedBands = 0
+    finished = true
+    return result
 
   let ocr = runWinRtOcrOnBmp(tmpBmp)
   if not ocr.ok:
     result.errMsg = ocr.errMsg
     return result
 
-  let known = extractKnownChampions(dataset)
   let parsed = parseCompositeOcr(ocr.lines, cap.bandHeight, known, win.width, win.height)
   result.ocrOk = true
   result.hasStage = parsed.hasStage
@@ -1272,6 +1357,16 @@ proc scanTftScreen*(dataset: Dataset): ScreenReading =
   result.shopSlots = parsed.shopSlots
   result.hasShopSlots = parsed.hasShopSlots
   result.rawLines = parsed.rawLines
+  if cacheableHudReading(result):
+    gDeltaGate.registrarLeituraBoa(cap.bandSignatures, identity)
+    if gDeltaGate.temCache:
+      gDeltaUltimaLeitura = result
+      gDeltaKnown = known
+      gDeltaPatch = dataset.patch
+      gDeltaSet = dataset.setNumber
+  else:
+    invalidateScreenDelta()
+  finished = true
 
 proc stageMajorOf*(stage: string): int =
   ## Major stage number ("2-2" -> 2); 0 when unparseable.
@@ -1302,6 +1397,7 @@ proc mergeScreenState*(base: PracticeInput, reading: ScreenReading,
   ## confidently read a region, and rejects implausible HP drops / gold-zero
   ## readings until repeated consistent readings confirm them.
   result.merged = base
+  if reading.ocrSkipped: return # cached display is not a new observation
   let isStageOneReset = reading.hasStage and reading.stage.startsWith("1-")
   if isStageOneReset:
     sanity = ScreenSanityState(pendingHp: -1)
